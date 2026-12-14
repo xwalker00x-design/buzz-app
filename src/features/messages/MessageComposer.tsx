@@ -170,10 +170,10 @@ import { fullSession, type ComposerSession } from "./composer-session";
 import { sendWithOwnerMentions } from "../relay/owner-mentions";
 import {
   draftTokens,
+  MESSAGE_TOKENS_TAG,
   messageTokenTags,
   readMessageTokens,
   signMessageTokens,
-  withKeptTokens,
 } from "./message-tokens";
 import type { RelaySession } from "../relay/session";
 import {
@@ -1800,9 +1800,9 @@ function Composer({
     parentId?: string;
     mediaTargetUrl?: string;
     chips?: true;
-    /** The chips it was signed with, which its edit restores as text, and
-     * that text: a chip stays signed while the edit keeps its text. */
-    tokens?: { list: readonly ComposerToken[]; text: string };
+    /** The chip tag it was opened with: a save refuses once another device
+     * changed the chips, which its text can't show. */
+    chipTag?: string;
   }>();
   const replacingRef = useRef(replacing);
   replacingRef.current = replacing;
@@ -2737,11 +2737,14 @@ function Composer({
           ? text.slice(0, -links.length - 2)
           : undefined;
     const next = editDraft(caption ?? text);
+    const chipTag = item.message.tags.find(
+      ([name]) => name === MESSAGE_TOKENS_TAG,
+    )?.[1];
     let signed: readonly ComposerToken[] = [];
     try {
       signed = readMessageTokens(item.message.tags);
     } catch {
-      // Invalid chips were never shown; the edit signs none of them.
+      // Invalid chips were never shown; the edit restores none of them.
     }
     const at = item.sendAt ?? Math.floor(Date.now() / 1000);
     const kept = (name: string, marker?: string) =>
@@ -2756,7 +2759,7 @@ function Composer({
       ...(parentId ? { parentId } : {}),
       ...(media ? { mediaTargetUrl: media } : {}),
       ...(caption === undefined ? {} : { chips: true as const }),
-      ...(signed.length ? { tokens: { list: signed, text: next.text } } : {}),
+      ...(chipTag === undefined ? {} : { chipTag }),
     };
     scheduledFiles.store.clear();
     if (caption !== undefined)
@@ -2765,6 +2768,9 @@ function Composer({
     valueRef.current = next;
     updateDraft(next);
     input.current.reset(next);
+    // Its chips come back as chips where their text is unambiguous; the rest
+    // stay text and send no context.
+    input.current.restoreChips(signed);
     setLinkEdit(null);
     caret.current = next.text.length;
     setError(undefined);
@@ -4074,11 +4080,7 @@ function Composer({
     let releaseAdded = () => {};
     let handedOff = false;
     try {
-      const tokens = withKeptTokens(
-        draftTokens(captured),
-        replaced?.tokens,
-        composerMarkdown(captured),
-      );
+      const tokens = draftTokens(captured);
       messageTokenTags(tokens, composerMarkdown(captured));
       if (command && onCommand) {
         const handled = onCommand(command, attempt.signal);
@@ -4433,6 +4435,7 @@ function Composer({
                 replaced.id,
                 template,
                 replaced.chips && uploaded.map((file) => file.url),
+                replaced.chipTag ?? "",
               )
               .then(() => {
                 notify(
