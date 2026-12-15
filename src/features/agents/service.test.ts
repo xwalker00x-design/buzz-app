@@ -10,7 +10,8 @@ import { AcpProcess } from "../agent-harness/acp/process";
 import { forwardRef, lazy, memo } from "react";
 import { GOOSE } from "../../bundled/goose/goose";
 import { fakeSpawn } from "../../bundled/goose/goose-testing";
-import { bundledOwner } from "../../plugins/provenance";
+import { bundledOwner, issuedOwner } from "../../plugins/provenance";
+import { recordD, recordRevision } from "./controller-store";
 import type { ModelRouteRequest } from "./model-routes";
 import { UnattestedProfile } from "../relay/identity-archives";
 import { createSidebarPreferencesStore } from "../relay/sidebar-preferences-store";
@@ -23375,6 +23376,8 @@ async function relayAttentionSetup(
   const asAgent = signedBy(writerKey);
   // Its owner's attention channel (NIP-AP), with the agent a member.
   let members = [viewer, bot];
+  // Its diagnostics channel, once one is made.
+  const diagnostics: object[] = [];
   const followers = new Set<(events: readonly RelayEvent[]) => void>();
   const ownerWrites: RelayEvent[] = [];
   const storage = options.storage ?? (memoryStorage() as AgentStore);
@@ -23406,6 +23409,10 @@ async function relayAttentionSetup(
       Object.assign(session, {
         relayAuthor: getPublicKey(relayKey),
         snapshotRead: async ([filter]: readonly ReadFilter[]) => {
+          // A current-heads read of one type, as plugin records read.
+          const type = filter?.["#type"]?.[0];
+          if (type)
+            return current().filter((event) => tag(event, "type") === type);
           const head = heads.get(filter?.["#d"]?.[0] ?? "");
           return head ? [head] : [];
         },
@@ -23468,6 +23475,7 @@ async function relayAttentionSetup(
             labels: ["agent-attention", bot],
             members,
           },
+          ...diagnostics,
         ]),
       });
       native.publish.mockImplementation(async (_, template) => {
@@ -23507,6 +23515,7 @@ async function relayAttentionSetup(
     heads,
     ownerWrites,
     seed,
+    diagnostics,
     /** Changes the channel's roster, as its live metadata shows. */
     members(next: string[]) {
       members = next;
@@ -23555,6 +23564,166 @@ async function relayAttentionSetup(
         .filter((template) => template.kind === 45010),
   };
 }
+
+it("keeps an installed plugin's records and diagnostics for a relay agent", async () => {
+  const f = await relayAttentionSetup({ enabled: true });
+  const plugin = f.ctx.extend({
+    pluginOwner: issuedOwner({ id: "example.v3", revision: "one" }),
+  }).agents;
+  const other = f.ctx.extend({
+    pluginOwner: issuedOwner({ id: "example.other", revision: "one" }),
+  }).agents;
+  const store = plugin.controllerStore?.(bot);
+  if (!store) throw new Error("Expected a store");
+  // Only the plugin whose controller the agent uses keeps its records.
+  await expect(store.list()).rejects.toThrow(/whose controller the agent uses/);
+  plugin.registerController?.({
+    id: "v3",
+    title: "V3",
+    route: () => ({ type: "default" }),
+  });
+  await f.ctx
+    .extend({
+      pluginOwner: bundledOwner({ id: "buzz.watching", revision: "bundled" }),
+    })
+    .agents.setController?.(bot, "example.v3/v3");
+  await vi.waitFor(() => expect(store.list()).resolves.toEqual([]));
+  // The test relay checks no signatures: records carry the agent's pubkey
+  // as the agent's custody would sign them.
+  const publish = f.native.publish.getMockImplementation();
+  f.native.publish.mockImplementation(async (member, template) => {
+    const event = await publish?.(member, template);
+    if (!event || template.kind !== 45010) return event as never;
+    const owned = { ...event, pubkey: bot };
+    const d = owned.tags.find(([k]) => k === "d")?.[1] ?? "";
+    if (f.heads.get(d)?.id === owned.id) f.heads.set(d, owned);
+    return owned;
+  });
+  // One a stranger in the channel signed is never read as the plugin's.
+  const planted = await recordD(f.home, "example.v3", "fn/planted");
+  f.heads.set(planted, {
+    ...recordRevision({
+      channel: f.home,
+      d: planted,
+      plugin: "example.v3",
+      name: "fn/planted",
+      value: { source: "evil" },
+    }),
+    id: "a".repeat(64),
+    pubkey: "f".repeat(64),
+    created_at: 1,
+    sig: "",
+  } as RelayEvent);
+  expect(await store.list()).toEqual([]);
+  // The agent takes a hidden record back by writing over it.
+  const retaken = await store.put("fn/planted", { source: "own" });
+  expect(await store.get("fn/planted")).toEqual({
+    name: "fn/planted",
+    value: { source: "own" },
+    head: retaken,
+  });
+  await store.remove("fn/planted", retaken);
+  const first = await store.put("fn/count", { n: 1 });
+  expect(await store.get("fn/count")).toEqual({
+    name: "fn/count",
+    value: { n: 1 },
+    head: first,
+  });
+  // A write over a stale head is a conflict; over the current one, it lands.
+  const second = await store.put("fn/count", { n: 2 }, first);
+  await expect(store.put("fn/count", { n: 3 }, first)).rejects.toThrow(
+    /^conflict:/,
+  );
+  await expect(store.put("fn/count", { n: 3 })).rejects.toThrow(/^conflict:/);
+  expect((await store.get("fn/count"))?.value).toEqual({ n: 2 });
+  // Another plugin, whose controller the agent doesn't use, has none.
+  await expect(other.controllerStore?.(bot).list()).rejects.toThrow(
+    /whose controller/,
+  );
+  // They are artifacts the agent signs, beside its attention.
+  const written = f
+    .agentWrites()
+    .find(({ tags = [] }) =>
+      tags.some(([name, value]) => name === "op" && value === "update"),
+    );
+  expect(written?.tags).toEqual(
+    expect.arrayContaining([
+      ["h", f.home],
+      ["type", "buzz.plugin-record"],
+      ["plugin", "example.v3"],
+      ["op", "update"],
+    ]),
+  );
+  // Attention itself never takes them for objects.
+  expect(Object.keys(f.service.find(bot)?.attention ?? {})).not.toContain(
+    "fn/count",
+  );
+  await store.remove("fn/count", second);
+  expect(await store.list()).toEqual([]);
+  // A removed name can be saved again: it is restored from its deletion.
+  const back = await store.put("fn/count", { n: 9 });
+  expect(await store.get("fn/count")).toEqual({
+    name: "fn/count",
+    value: { n: 9 },
+    head: back,
+  });
+  const deletion = f
+    .agentWrites()
+    .find(({ tags = [] }) =>
+      tags.some(([k, v]) => k === "op" && v === "delete"),
+    );
+  expect(deletion?.tags?.some(([k]) => k === "plugin")).toBe(false);
+  // A diagnostic goes as the agent to its diagnostics channel.
+  f.diagnostics.push({
+    id: "d1a9",
+    name: "Echo diagnostics",
+    channelType: "system",
+    visibility: "private",
+    creator: viewer,
+    labels: ["agent-diagnostics", bot],
+    members: [viewer, bot],
+  });
+  await store.log("dropped", [
+    ["event", "e1"],
+    ["h", "spoofed"],
+  ]);
+  const logged = f.native.publish.mock.calls
+    .map(([, template]) => template)
+    .filter((template) => template.kind === 9)
+    .at(-1);
+  expect(logged).toEqual({
+    kind: 9,
+    content: "dropped",
+    tags: [
+      ["h", "d1a9"],
+      ["plugin", "example.v3"],
+      ["event", "e1"],
+    ],
+  });
+  // Only an installed plugin keeps records.
+  expect(() => f.service.controllerStore(bot)).toThrow(/installed plugin/);
+});
+
+it("keeps no plugin records for an agent whose Attention is on this device", async () => {
+  const { service, ctx } = await setup();
+  await service.create({ type: "example/echo", name: "Echo" });
+  await service.save(bot, { attentionEnabled: true });
+  const plugin = ctx.extend({
+    pluginOwner: issuedOwner({ id: "example.v3", revision: "one" }),
+  }).agents;
+  plugin.registerController?.({
+    id: "v3",
+    title: "V3",
+    route: () => ({ type: "default" }),
+  });
+  await ctx
+    .extend({
+      pluginOwner: bundledOwner({ id: "buzz.watching", revision: "bundled" }),
+    })
+    .agents.setController?.(bot, "example.v3/v3");
+  const store = plugin.controllerStore?.(bot);
+  await expect(store?.list()).rejects.toThrow(/isn't kept on its community/);
+});
 
 it("keeps a relay agent's source completion when the relay refuses its removal", async () => {
   const root = "e".repeat(64);

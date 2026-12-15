@@ -180,6 +180,68 @@ resolves `{ status: "delivered" }`, which means handed to the agent, not
 finished, or `{ status: "dropped", reason }`. Older hosts omit the marker and
 deliver the wake without the guard; never send a wake to probe for support.
 
+### Agent controllers
+
+A controller decides, for each agent set to it, what happens to a wake
+before it queues: a mention, a watch match, a catch-up, a source result or
+a due timer. A timer brings no message; `handled` stands in for its turn,
+such as when the controller ran a function instead, and the occurrence
+counts as run either way.
+Check `typeof ctx.agents.registerController === "function"`; older hosts omit
+it. Register with `registerController({ id, title, description?, failure?,
+route })`. `failure: "turn"` makes a failure or timeout start a turn instead
+of counting as `default`, for a controller that replaces classifiers.
+The host lists what is registered with `ctx.agents.controllers()`. The owner
+chooses an agent's controller on its Attention tab, which stores
+`<plugin id>/<id>`; a plugin can't choose for them, since the controller
+calls tools as the agent. An agent with no controller, one whose controller
+isn't registered now, or one whose Attention is off gets built-in delivery.
+
+`route({ agent, trigger, signal, tools })` answers one of:
+
+- `{ type: "default" }`: go on as without a controller.
+- `{ type: "turn", note? }`: start the turn now, skipping the watch's
+  classifier.
+- `{ type: "drop", reason? }`: wake nothing.
+- `{ type: "handled", summary? }`: the controller did the work; no turn.
+
+A throw, an invalid answer or no answer within 30 seconds counts as
+`default`. If the controller already called a tool that doesn't only read,
+it counts as a turn instead, with a note saying which tools it called, so
+the agent neither misses the wake nor repeats the work. `signal` aborts at
+that deadline, when the wake is no longer wanted, when the plugin stops and
+once the controller answers; don't act after it aborts. The host asks about
+several wakes of one agent at once and applies the answers in the order the
+wakes arrived, so a controller that keeps state must not assume it sees them
+one at a time. When the owner chooses a controller again mid-decision, even
+the same one, the decision's answer is ignored and the wake goes on as
+`default`, unless the controller had already called a tool: then the host's
+turn with its note still starts. The host still owns lanes, budgets and
+delivery, so a controller cannot start more turns than the agent's settings
+allow. While deciding, `tools.callTool(name, args?, { channel?, root? })`
+calls one of the agent's tools as the agent and resolves `{ text, isError }`.
+That is the agent's whole tool set, plugin-added tools included; settings and
+Bestie tools work only for an agent allowed them. Pass `channel` (and `root`)
+for a tool that needs a conversation, such as one that posts. Tools that need
+a native operation proof or `queueMessage` aren't available to controllers
+yet. `agent.protected` says whether tool protection is on; a controller must
+not run anything for a protected agent outside that protection. Tools are
+unavailable for an agent with tool protection. Calls reject once `signal`
+aborts, or once the agent no longer uses this controller.
+
+`ctx.agents.controllerStore?.(agent)` keeps the plugin's state for an agent
+on its community, signed by the agent, for an agent whose Attention is kept
+there; every call rejects otherwise. `list()`, `get(name)`,
+`put(name, value, head?)` and `remove(name, head)` work on the plugin's own
+records in the agent's attention channel: JSON values of at most 64 KiB,
+each with the head it was read at. A `put` over a stale head, or a create of
+a name that exists, rejects with a message starting `conflict:`; read again
+and decide again. `log(text, tags?)` posts one diagnostic as the agent in its
+diagnostics channel, a hidden private channel holding its owner, the agent,
+and any agents the owner adds, made on first use; `diagnosticsChannel()`
+gives its id so the agent's tools can point at it. Never put message text
+from other conversations in a diagnostic.
+
 ### Queued agent messages
 
 For a quiet stream or forum post from an added tool, check both

@@ -1863,6 +1863,23 @@ export type Agents = {
   addAttentionSource(
     source: import("./attention-sources").AttentionSource,
   ): void;
+  /** Registers a controller agents can be set to: it decides each of their
+   * wakes before it queues (see controller.ts). Its id is
+   * `<plugin id>/<controller.id>`. It is removed when the plugin stops, and
+   * its agents go back to built-in delivery. Older hosts omit it. */
+  registerController?(
+    controller: import("./controller").PluginController,
+  ): void;
+  /** Records and diagnostics this plugin keeps for the agent on its
+   * community (see controller.ts). Installed plugins only. Older hosts omit
+   * it. */
+  controllerStore?(agent: AgentKey): import("./controller").ControllerStore;
+  /** The controllers registered now, built-in delivery not included. */
+  controllers?(): readonly Readonly<{
+    id: string;
+    title: string;
+    description?: string;
+  }>[];
   /** Sets the controller that decides the agent's wakes, by id; `null` for
    * the built-in behavior. The choice lets that controller call tools as the
    * agent, so only the host's own views offer it: other callers are refused.

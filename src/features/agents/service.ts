@@ -95,6 +95,15 @@ import { AgentSaveButton } from "./AgentSaveButton";
 import { useOpenTranscript } from "./OpenedConversation";
 import { TranscriptPanel } from "./TranscriptPanel";
 import { isBundledOwner, isIssuedOwner } from "../../plugins/provenance";
+import {
+  diagnosticTemplate,
+  parseRecords,
+  RECORD_LIMIT,
+  RECORD_TYPE,
+  recordD,
+  recordName,
+  recordRevision,
+} from "./controller-store";
 import { pluginInstalled } from "../../plugins/installation-status";
 import { pluginCallerLive } from "../../plugins/status";
 import {
@@ -342,7 +351,15 @@ import {
   saveAutoResumed,
 } from "./auto-resume";
 import { AttentionSources, type AttentionProducer } from "./attention-sources";
-import { Controllers } from "./controller";
+import {
+  type AgentController,
+  type ControllerStore,
+  type ControllerToolResult,
+  Controllers,
+  type PluginController,
+} from "./controller";
+import { ARTIFACT_KIND, readHead } from "./agent-config-artifacts";
+import { sessionTools } from "../../buzz-mcp/session-tools";
 import type { ImportedAttention } from "./snapshot-attention";
 import { type AddedTool, BUZZ_SESSION } from "../../buzz-mcp/session-tools";
 import { nameSoloChat } from "./solo-chat-name";
@@ -840,6 +857,15 @@ export function agentRestartControls(service: AgentsService) {
   };
 }
 
+/** Whether Buzz tool `name` says it only reads. */
+const readOnlyTool = (name: string) =>
+  sessionTools().some(
+    (tool) =>
+      tool.name === name &&
+      (tool as { annotations?: { readOnlyHint?: boolean } }).annotations
+        ?.readOnlyHint === true,
+  );
+
 export class AgentsService extends Service implements Agents {
   static {
     bindOwn = (service, agent, live) => service.#connectAgent(agent, live);
@@ -984,7 +1010,10 @@ export class AgentsService extends Service implements Agents {
   private readonly toolNames = new Set<string>();
   private readonly attentionSources;
   /** Controllers registered on this copy (`./controller`). */
-  readonly controllers = new Controllers();
+  private readonly controllerRegistry = new Controllers();
+  /** Each agent's controller decisions in flight, by pubkey, so a new choice
+   * stops them. */
+  private readonly deciding = new Map<string, Set<AbortController>>();
   /** A token per agent pubkey, replaced on each choice of its controller. */
   private readonly choices = new Map<string, object>();
   private readonly sourceTails = new Map<string, Promise<void>>();
@@ -1469,6 +1498,22 @@ export class AgentsService extends Service implements Agents {
           await channels?.resolve?.(unknown, { signal, viewerLookup: false });
       },
       dm: (agent, event) => this.dm(agent, event),
+      // A plugin's diagnostic is marked with its `plugin` tag, so it counts
+      // even before the channel's metadata loads.
+      system: (agent, event) => {
+        const summary = this.channelOf(agent, event);
+        if (summary) return summary.channelType === "system";
+        // Unknown yet: a diagnostic's marker tags, signed by an agent of
+        // this agent's owner, count it as one.
+        const has = (name: string) => event.tags.some(([k]) => k === name);
+        return (
+          has("plugin") &&
+          has("outcome") &&
+          this.identities.some(
+            (row) => row.pubkey === event.pubkey && row.owner === agent.owner,
+          )
+        );
+      },
       unattended: (agent, event, live) => {
         const channel = event.tags.find((tag) => tag[0] === "h")?.[1];
         const session = this.connectionOf(agent)?.session;
@@ -1941,7 +1986,7 @@ export class AgentsService extends Service implements Agents {
       choice: (agent) => this.choiceOf(agent.pubkey),
       controller: (agent) =>
         agent.attentionEnabled
-          ? this.controllers.get(agent.controller)
+          ? this.controllerRegistry.get(agent.controller)
           : undefined,
       context: (agent, event) => this.context(agent, event),
       displayName: (agent, pubkey) => this.displayName(agent, pubkey),
@@ -2853,6 +2898,374 @@ export class AgentsService extends Service implements Agents {
       this.ctx,
       when ? { id, text, when } : { id, text },
     );
+  }
+  registerController(controller: PluginController) {
+    // What is checked is what is kept, whatever the object does later.
+    const { id: local, title, description, route, failure } = controller;
+    // Named for the plugin the runtime issued this scope to: a scope can put
+    // any owner in `pluginOwner` (provenance.ts).
+    const owner = this.ctx.pluginOwner;
+    if (!owner || !isIssuedOwner(owner))
+      throw new Error("Only an installed plugin can register a controller");
+    const plugin = owner.id;
+    if (
+      !/^[a-z0-9][a-z0-9._-]*$/.test(local ?? "") ||
+      typeof title !== "string" ||
+      !title.trim() ||
+      (description !== undefined && typeof description !== "string") ||
+      (failure !== undefined && failure !== "default" && failure !== "turn") ||
+      typeof route !== "function"
+    )
+      throw new Error("A controller needs an id, a title and route");
+    const id = `${plugin}/${local}`;
+    // Taken at registration, not activation, so a second plugin naming the
+    // same controller fails where it registers.
+    if (this.controllerRegistry.get(id))
+      throw new Error(`A controller named ${id} is already registered`);
+    // Aborted when the plugin stops, so a decision still running stops
+    // acting as the agent and its answer counts as a failure.
+    let removed = new AbortController();
+    const registered: AgentController = {
+      id,
+      title: title.trim(),
+      ...(description?.trim() ? { description: description.trim() } : {}),
+      ...(failure ? { failure } : {}),
+      route: ({ acted, current, ...input }) => {
+        // Aborted when the owner chooses again, even this same controller,
+        // so a decision begun under an earlier choice can't act later.
+        const chosen = new AbortController();
+        const pubkey = input.agent.pubkey;
+        const pending = this.deciding.get(pubkey) ?? new Set();
+        pending.add(chosen);
+        this.deciding.set(pubkey, pending);
+        const signal = AbortSignal.any([
+          input.signal,
+          removed.signal,
+          chosen.signal,
+        ]);
+        const stopped = new Promise<never>((_, reject) => {
+          const stop = () => reject(new Error(`Controller ${id} was removed`));
+          if (signal.aborted) stop();
+          else signal.addEventListener("abort", stop, { once: true });
+        });
+        stopped.catch(() => {});
+        return Promise.race([
+          // Called inside the chain, so a synchronous throw still settles it.
+          Promise.resolve().then(() =>
+            route.call(controller, {
+              ...input,
+              signal,
+              tools: {
+                callTool: (name, args, where) => {
+                  // Checked at every call: once the decision ends, the wake
+                  // is cancelled or its watch stops, the owner chooses again
+                  // or Attention stops, it no longer acts as the agent.
+                  if (
+                    signal.aborted ||
+                    current?.() === false ||
+                    !this.controls(input.agent.key, id)
+                  )
+                    return Promise.reject(
+                      new Error(`Controller ${id} no longer decides this wake`),
+                    );
+                  // A protected agent's tool calls need a conversation's
+                  // context to check, which a controller has none of.
+                  if (this.liveAgent(input.agent.key)?.protection)
+                    return Promise.reject(
+                      new Error(
+                        "Controllers can't call tools for an agent with tool protection",
+                      ),
+                    );
+                  // Marked before it leaves: a write in flight at the
+                  // deadline or removal may still land.
+                  if (!readOnlyTool(name)) acted?.(name);
+                  return this.controllerTool(
+                    input.agent.key,
+                    signal,
+                    () =>
+                      current?.() !== false &&
+                      this.controls(input.agent.key, id),
+                    name,
+                    args,
+                    where,
+                  );
+                },
+              },
+            }),
+          ),
+          stopped,
+        ]).finally(() => {
+          pending.delete(chosen);
+          if (!pending.size && this.deciding.get(pubkey) === pending)
+            this.deciding.delete(pubkey);
+        });
+      },
+    };
+    this.ctx.effect(() => {
+      removed = new AbortController();
+      const remove = this.controllerRegistry.add(registered);
+      return () => {
+        removed.abort();
+        remove();
+      };
+    });
+  }
+  /** Whether controller `id` decides the agent's wakes now: it is chosen and
+   * Attention runs for the agent. */
+  private controls(key: AgentKey, id: string) {
+    const agent = this.liveAgent(key);
+    return (
+      !!agent?.attentionEnabled &&
+      this.controllerOf(pubkeyOf(key)) === id &&
+      this.controllerRegistry.get(id) !== undefined
+    );
+  }
+  controllers = () =>
+    this.controllerRegistry
+      .list()
+      .map(({ id, title, description }) =>
+        description === undefined ? { id, title } : { id, title, description },
+      );
+  /** Records and diagnostics this installed plugin keeps for agent `key` on
+   * its community (controller-store.ts). The agent signs them, so only an
+   * agent whose Attention is on its community has them. */
+  controllerStore(key: AgentKey): ControllerStore {
+    const owner = this.ctx.pluginOwner;
+    if (!owner || !isIssuedOwner(owner))
+      throw new Error("Only an installed plugin keeps agent records");
+    const plugin = owner.id;
+    const where = () => {
+      // Only while the agent is set to one of this plugin's controllers and
+      // Attention runs for it: choosing the controller is what lets a plugin
+      // act as the agent (setController), so it gates this too.
+      const chosen = this.controllerOf(pubkeyOf(key));
+      if (!chosen?.startsWith(`${plugin}/`) || !this.controls(key, chosen))
+        throw new Error(
+          "Only the plugin whose controller the agent uses keeps records for it",
+        );
+      const entry = this.relayAttention.get(key);
+      const identity = this.liveMember(key);
+      const native = this.native;
+      const read = entry?.binding.session.snapshotRead;
+      if (!entry || !identity || !native || !read)
+        throw new Error(
+          "This agent's Attention isn't kept on its community, so plugins can't keep records for it",
+        );
+      return { entry, identity, native, read };
+    };
+    /** The attention channel's id, from its last complete set. */
+    const channelOf = async () => {
+      const { entry } = where();
+      const set = entry.relay.current() ?? (await entry.relay.read());
+      return set.channel;
+    };
+    const readAll = async (signal?: AbortSignal) => {
+      const { read } = where();
+      const channel = await channelOf();
+      const events = await read(
+        [
+          {
+            kinds: [ARTIFACT_KIND],
+            "#h": [channel],
+            "#type": [RECORD_TYPE],
+            artifact: "current",
+            limit: RECORD_LIMIT,
+          },
+        ],
+        { signal },
+      );
+      if (events.length >= RECORD_LIMIT)
+        throw new Error("This agent has too many plugin records to read");
+      return parseRecords(events, channel, plugin, pubkeyOf(key));
+    };
+    const send = async (
+      name: string,
+      value: unknown,
+      head: string | undefined,
+    ) => {
+      const { identity, native, read } = where();
+      const channel = await channelOf();
+      const d = await recordD(channel, plugin, recordName(name));
+      const sender = agentSender((revision) =>
+        native.publish(identity, revision),
+      );
+      let sent = await sender(
+        recordRevision({ channel, d, plugin, name, prev: head, value }),
+      );
+      // A create over a removed record: NIP-AR's ensure flow restores it
+      // from its deletion head (as attention-relay.ts does).
+      if (
+        sent.status === "refused" &&
+        (sent.refusal === "duplicate" || sent.refusal === "conflict") &&
+        head === undefined &&
+        value !== undefined
+      ) {
+        const current = await readHead(read, channel, d);
+        const deleted = current?.tags.some(
+          ([k, v]) => k === "op" && v === "delete",
+        );
+        // A deletion is restored. A live head another member signed is
+        // hidden from reads, so the agent writes over it rather than leave
+        // the name stuck.
+        if (current && (deleted || current.pubkey !== identity.pubkey))
+          sent = await sender(
+            recordRevision({
+              channel,
+              d,
+              plugin,
+              name,
+              prev: current.id,
+              value,
+              ...(deleted ? { restore: true } : {}),
+            }),
+          );
+      }
+      if (sent.status === "accepted") return sent.id;
+      if (sent.status === "refused" && sent.refusal === "conflict")
+        throw new Error(`conflict: record ${name} changed; read it again`);
+      if (sent.status === "refused" && sent.refusal === "duplicate")
+        throw new Error(`conflict: record ${name} already exists`);
+      throw new Error(`Record ${name} was not saved: ${sent.message}`);
+    };
+    let diagnostics: Promise<string> | undefined;
+    const diagnosticsChannel = (signal?: AbortSignal) => {
+      diagnostics ??= (async () => {
+        const { entry, identity } = where();
+        const { binding } = entry;
+        // Its owner makes it, so only on the owner's own connection, not
+        // one signed in as the agent.
+        if (!("viewer" in binding) || binding.viewer !== identity.owner)
+          throw new Error("Only the agent's owner's app keeps its diagnostics");
+        const channels = attentionChannels(binding.session, identity.owner);
+        if (!channels) throw new Error("This community can't keep diagnostics");
+        const subject = agentSubject(identity.pubkey);
+        const found = await channels.ensure(
+          "agent-diagnostics",
+          subject,
+          `${identity.name} diagnostics`,
+          signal,
+        );
+        if (!found.members?.includes(identity.pubkey)) {
+          const added = await channels.addMember(
+            found.id,
+            identity.pubkey,
+            signal,
+          );
+          if (added.status === "failed")
+            throw new Error(
+              `The agent couldn't join its diagnostics channel: ${added.error}`,
+            );
+        }
+        return found.id;
+      })();
+      // A failure is tried again on the next call.
+      diagnostics.catch(() => {
+        diagnostics = undefined;
+      });
+      return diagnostics;
+    };
+    return Object.freeze({
+      list: async (signal?: AbortSignal) =>
+        [...(await readAll(signal)).values()].map(({ name, value, head }) => ({
+          name,
+          value,
+          head,
+        })),
+      get: async (name: string, signal?: AbortSignal) => {
+        const found = (await readAll(signal)).get(recordName(name));
+        return (
+          found && { name: found.name, value: found.value, head: found.head }
+        );
+      },
+      put: (name: string, value: unknown, head?: string) => {
+        if (value === undefined)
+          return Promise.reject(new Error("Use remove to delete a record"));
+        return send(name, value, head);
+      },
+      remove: async (name: string, head: string) => {
+        await send(name, undefined, head);
+      },
+      diagnosticsChannel,
+      log: async (
+        text: string,
+        tags?: readonly (readonly [string, string])[],
+        signal?: AbortSignal,
+      ) => {
+        const channel = await diagnosticsChannel(signal);
+        const { identity, native } = where();
+        const event = await native.publish(
+          identity,
+          diagnosticTemplate(channel, plugin, text, tags),
+        );
+        return event.id;
+      },
+    });
+  }
+  /** Calls Buzz tool `name` as the agent for a controller deciding a wake. */
+  private async controllerTool(
+    key: AgentKey,
+    signal: AbortSignal,
+    /** Whether the controller may still act for the wake; checked again
+     * when the call dispatches and before it publishes. */
+    allowed: () => boolean,
+    name: string,
+    args: Readonly<Record<string, unknown>> = {},
+    where: Readonly<{ channel?: string; root?: string }> = {},
+  ): Promise<ControllerToolResult> {
+    signal.throwIfAborted();
+    if (typeof name !== "string")
+      throw new Error(`Controllers cannot call ${String(name)}`);
+    const handle = runnersOf(this).handle(key);
+    if (!handle) throw new Error("This agent is not running here");
+    const source = ownerReads(this.relay(key), pubkeyOf(key));
+    if (!source) throw new Error("The agent's community is not connected");
+    const client = appClient(handle, {
+      signal,
+      relayAuthor: source.relayAuthor?.(),
+      signingAuthority: source.workflowAuthority() ?? null,
+      searchFrom: source.searchFrom?.(),
+      check: () => {
+        if (!allowed())
+          throw new Error("The controller no longer decides this wake");
+        if (
+          ownerReads(this.relay(key), pubkeyOf(key))?.connection !==
+          source.connection
+        )
+          throw new Error("The agent's community connection changed");
+      },
+      read: () =>
+        Promise.reject(new Error("Controllers cannot read local files")),
+      memories: (slug, strong) => source.memoryListing(signal, slug, strong),
+    });
+    const answer = (await respond(
+      client,
+      {
+        ...(where.channel === undefined ? {} : { channel: where.channel }),
+        ...(where.root === undefined ? {} : { root: where.root }),
+      },
+      {
+        jsonrpc: "2.0",
+        id: 1,
+        method: "tools/call",
+        params: { name, arguments: args },
+      },
+      // The agent's own tool set: plugin tools too. Settings and Bestie tools
+      // answer only when the agent's handle grants them, as in its turns.
+      this.tools(),
+    )) as {
+      result?: {
+        content?: { type: string; text?: string }[];
+        isError?: boolean;
+      };
+    };
+    const content = answer.result?.content ?? [];
+    return {
+      text: content
+        .map((part) => (part.type === "text" ? (part.text ?? "") : ""))
+        .filter(Boolean)
+        .join("\n"),
+      isError: answer.result?.isError === true,
+    };
   }
   /** The instructions active plugins give this agent's turns now, ordered by
    * plugin and id so the order plugins start in does not change a prompt. */
@@ -5180,6 +5593,8 @@ export class AgentsService extends Service implements Agents {
     await writeController(this.storage, identity.pubkey, controller);
     // A decision begun under the earlier choice no longer applies.
     this.choices.set(identity.pubkey, {});
+    for (const decision of this.deciding.get(identity.pubkey) ?? [])
+      decision.abort();
     this.update();
     this.notify();
   }
