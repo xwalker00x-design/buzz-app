@@ -296,6 +296,8 @@ import {
   writeArchiveUnchecked,
   recentEntries,
   removeRecord,
+  readController,
+  writeController,
   splitLegacyRecords,
   writeRecord,
   writeTeams,
@@ -340,6 +342,7 @@ import {
   saveAutoResumed,
 } from "./auto-resume";
 import { AttentionSources, type AttentionProducer } from "./attention-sources";
+import { Controllers } from "./controller";
 import type { ImportedAttention } from "./snapshot-attention";
 import { type AddedTool, BUZZ_SESSION } from "../../buzz-mcp/session-tools";
 import { nameSoloChat } from "./solo-chat-name";
@@ -980,6 +983,10 @@ export class AgentsService extends Service implements Agents {
   /** Every added tool's name, its plugin active or still starting. */
   private readonly toolNames = new Set<string>();
   private readonly attentionSources;
+  /** Controllers registered on this copy (`./controller`). */
+  readonly controllers = new Controllers();
+  /** A token per agent pubkey, replaced on each choice of its controller. */
+  private readonly choices = new Map<string, object>();
   private readonly sourceTails = new Map<string, Promise<void>>();
   private readonly listeners = new Set<() => void>();
   private requests: readonly AgentCreationRequest[] = [];
@@ -1929,6 +1936,13 @@ export class AgentsService extends Service implements Agents {
       },
       classifier: (community) => this.classifier(community),
       decisions: () => this.decisions,
+      // Only while Attention runs for it: off, its wakes go on as built in,
+      // and the choice is kept for when Attention is back.
+      choice: (agent) => this.choiceOf(agent.pubkey),
+      controller: (agent) =>
+        agent.attentionEnabled
+          ? this.controllers.get(agent.controller)
+          : undefined,
       context: (agent, event) => this.context(agent, event),
       displayName: (agent, pubkey) => this.displayName(agent, pubkey),
       custody: native && {
@@ -5148,6 +5162,26 @@ export class AgentsService extends Service implements Agents {
       },
       onRevision,
     );
+  }
+  /** Chooses the controller for the agent's identity. Only the host's own
+   * views offer the choice, since it lets that controller call tools as the
+   * agent; a plugin can't choose itself. */
+  async setController(key: AgentKey, controller: string | null) {
+    // Only a scope the runtime issued to a bundled plugin: a scope can put
+    // any owner, or none, in `pluginOwner` (provenance.ts).
+    const owner = this.ctx.pluginOwner;
+    if (!owner || !isBundledOwner(owner))
+      throw new Error("Only Buzz itself can choose an agent's controller");
+    if (controller !== null && (typeof controller !== "string" || !controller))
+      throw new Error("Choose a controller by its id");
+    const identity = this.liveMember(key);
+    if (!identity) throw new Error("This agent isn't here");
+    this.refuseUnfinishedRemoval(key);
+    await writeController(this.storage, identity.pubkey, controller);
+    // A decision begun under the earlier choice no longer applies.
+    this.choices.set(identity.pubkey, {});
+    this.update();
+    this.notify();
   }
   async setMcp(key: AgentKey, list: McpList) {
     const agent = this.liveAgent(key);
@@ -8404,6 +8438,7 @@ export class AgentsService extends Service implements Agents {
       await removeSessionPrompts(this.storage, key);
       await removeStandaloneSessions(this.storage, key);
       await removeAttentionWakes(this.storage, key);
+      if (key === pubkeyOf(key)) await writeController(this.storage, key, null);
     }
     const { [key]: _, ...others } = this.records;
     this.records = next ? { ...others, [key]: next } : others;
@@ -8797,6 +8832,7 @@ export class AgentsService extends Service implements Agents {
     const editor = this.editorConfig(identity, record.config as object);
     const executionBinding = this.executions.read(identity.key);
     const attentionProblem = this.attentionProblem(identity.key, record);
+    const controller = this.controllerOf(identity.pubkey);
     return Object.freeze({
       key: identity.key,
       pubkey: identity.pubkey,
@@ -8815,6 +8851,7 @@ export class AgentsService extends Service implements Agents {
       ...(record.sourceRuns ? { sourceRuns: record.sourceRuns } : {}),
       attentionHistory: record.attentionHistory,
       attentionEnabled: this.attentionRuns(identity.key, record),
+      ...(controller && { controller }),
       ...(this.attentionPending(identity.key, record) && {
         attentionPending: true,
       }),
@@ -8980,6 +9017,18 @@ export class AgentsService extends Service implements Agents {
       schema: this.types().find((type) => type.key === agent.type)
         ?.syncedSettings?.schema,
     };
+  }
+  /** A token for the owner's current choice of the agent's controller. */
+  private choiceOf(pubkey: string) {
+    let choice = this.choices.get(pubkey);
+    if (!choice) {
+      choice = {};
+      this.choices.set(pubkey, choice);
+    }
+    return choice;
+  }
+  private controllerOf(pubkey: string) {
+    return readController(this.storage, pubkey);
   }
   private archiveUnchecked(pubkey: string) {
     return this.unarchiving.has(pubkey) || undefined;
@@ -9808,6 +9857,7 @@ export class AgentsService extends Service implements Agents {
           prior.sourceRuns === record.sourceRuns &&
           prior.attentionHistory === record.attentionHistory &&
           prior.attentionEnabled === this.attentionRuns(identity.key, record) &&
+          prior.controller === this.controllerOf(identity.pubkey) &&
           !!prior.attentionPending ===
             this.attentionPending(identity.key, record) &&
           prior.attentionProblem ===
