@@ -3004,9 +3004,11 @@ export class AgentsService extends Service implements Agents {
     this.ctx.effect(() => {
       removed = new AbortController();
       const remove = this.controllerRegistry.add(registered);
+      this.controllersChanged();
       return () => {
         removed.abort();
         remove();
+        this.controllersChanged();
       };
     });
   }
@@ -3019,6 +3021,17 @@ export class AgentsService extends Service implements Agents {
       this.controllerOf(pubkeyOf(key)) === id &&
       this.controllerRegistry.get(id) !== undefined
     );
+  }
+  /** Shows the registered controllers in the snapshot, so views update. */
+  private controllersChanged() {
+    const controllers = this.controllers();
+    const { controllers: _, ...rest } = this.state;
+    this.state = Object.freeze(
+      controllers.length
+        ? { ...rest, controllers: freezeArray(controllers) }
+        : rest,
+    );
+    this.notify();
   }
   controllers = () =>
     this.controllerRegistry
