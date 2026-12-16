@@ -2071,6 +2071,9 @@ function Composer({
     !!submission?.locked ||
     (editing.target && (editing.locked || editDisabled)) ||
     false;
+  /** Chips coming back into a reopened message rewrite its text as no one
+   * typed it, so they send no typing notice. */
+  const restoring = useRef(false);
   const notifyTyping = useTypingBroadcast(
     session.typing?.send,
     channelId,
@@ -2681,7 +2684,12 @@ function Composer({
       input.current.reset(next);
       // Its chips come back as chips where their text is unambiguous; the
       // rest stay text and send no context.
-      input.current.restoreChips(entry.message.tokens ?? []);
+      restoring.current = true;
+      try {
+        input.current.restoreChips(entry.message.tokens ?? []);
+      } finally {
+        restoring.current = false;
+      }
       setLinkEdit(null);
       caret.current = next.text.length;
       setError(undefined);
@@ -2785,7 +2793,12 @@ function Composer({
     input.current.reset(next);
     // Its chips come back as chips where their text is unambiguous; the rest
     // stay text and send no context.
-    input.current.restoreChips(signed);
+    restoring.current = true;
+    try {
+      input.current.restoreChips(signed);
+    } finally {
+      restoring.current = false;
+    }
     setLinkEdit(null);
     caret.current = next.text.length;
     setError(undefined);
@@ -5690,7 +5703,8 @@ function Composer({
                   }
                   saveDraft(next, "editor");
                   completion.observe(true);
-                  if (textChanged && next.text.trim()) notifyTyping();
+                  if (textChanged && next.text.trim() && !restoring.current)
+                    notifyTyping();
                 }}
                 onFormatsChange={setActiveFormats}
                 onEditLink={setLinkEdit}
