@@ -167,7 +167,10 @@ export function RichComposerInput({
   // Recipients, not keystrokes, change chip names: typing prose must not
   // copy every profile or scan every member of a large channel.
   const recipientKey = JSON.stringify(
-    draft.recipients.map(({ pubkey, name }) => [pubkey, name]),
+    [...draft.recipients, ...(draft.quiet ?? [])].map(({ pubkey, name }) => [
+      pubkey,
+      name,
+    ]),
   );
   // Chip labels and facts come from names.lookup.
   const names = useNamesRevision(session.names, recipientKey !== "[]");
@@ -348,6 +351,12 @@ export function RichComposerInput({
     };
     for (const recipient of draft.recipients)
       add(recipient.start, recipient.end, recipient.pubkey);
+    // Names typed with `@.` are chips too, drawn as references.
+    const quiet = new Set<number>();
+    for (const person of draft.quiet ?? []) {
+      quiet.add(person.start);
+      add(person.start, person.end, person.pubkey);
+    }
     // Identity links are display references, not new notification recipients.
     // Keep their exact source token so editing surrounding prose preserves it.
     const profileLinks = new Map<number, { pubkey: string; label: string }>();
@@ -442,15 +451,12 @@ export function RichComposerInput({
               qualifier={qualifier}
               reveal={!!mention && reveal.has(mention)}
               muted={
-                // A profile link names someone without notifying them, as
-                // the sent message will show it (profile-mentions.ts).
-                profile
-                  ? namedWithoutNotifying(
-                      { mentions: notified ?? [] },
-                      profile.pubkey,
-                    )
-                    ? "won't be notified"
-                    : undefined
+                // A quiet name or a profile link names someone, notified
+                // only when the message also tags them, as the sent message
+                // will show it (profile-mentions.ts).
+                (profile || quiet.has(start)) &&
+                namedWithoutNotifying({ mentions: notified ?? [] }, identity)
+                  ? "won't be notified"
                   : mention && muted?.includes(mention)
                     ? `not in this ${mutedPlace}, won't be notified`
                     : undefined
