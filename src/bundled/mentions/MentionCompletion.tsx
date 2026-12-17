@@ -30,7 +30,10 @@ import {
   withTeams,
 } from "./mention-ranking";
 import { resolveSpaceMention } from "./resolve-space-mention";
-import { SelectedMentionContext } from "../../features/messages/selected-mention-context";
+import {
+  SelectedMentionContext,
+  ToolbarAgentsContext,
+} from "../../features/messages/selected-mention-context";
 import { DraftMentionRoster } from "../../features/messages/draft-mention-roster";
 import { mentionTerminator } from "../../features/messages/mention-draft";
 import { AgentsContext } from "../../features/agents/react";
@@ -106,6 +109,7 @@ export function MentionCompletion({
     model,
   );
   const selected = useContext(SelectedMentionContext);
+  const toolbar = useContext(ToolbarAgentsContext);
   const roster = useContext(DraftMentionRoster);
   const community = useContext(AgentsContext);
   const draftRoster = roster?.recipients;
@@ -226,8 +230,9 @@ export function MentionCompletion({
         ].flatMap((c) => [...c.aliases, c.label]),
       ) ||
       (teams.names.length > 0 && matchesMentionQuery(query.query, teams.names));
-    // A one-to-one DM's other member gets every message there, so they can't
-    // be named quietly; nor can you, or a team.
+    // A one-to-one DM's other member gets every message there, and the Solo
+    // toolbar's agents every message sent with them picked, so they can't be
+    // named quietly; nor can you, or a team.
     const partner =
       channel?.channelType === "dm" && channel.members?.length === 2
         ? channel.members.find((key) => key !== session.viewer)
@@ -238,7 +243,8 @@ export function MentionCompletion({
         ? choices.filter(
             ({ recipient }) =>
               recipient.pubkey !== session.viewer &&
-              recipient.pubkey !== partner,
+              recipient.pubkey !== partner &&
+              !toolbar.includes(recipient.pubkey),
           )
         : choices;
     const matchingTeams = admitted && !quiet ? teams.choices : [];
@@ -523,6 +529,7 @@ export function MentionCompletion({
     community,
     fixed,
     quiet,
+    toolbar,
   ]);
   return null;
 }

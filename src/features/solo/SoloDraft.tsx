@@ -532,6 +532,15 @@ function SoloDraftEditor({
       }
       const recipients = tagged.filter((key) => !references.includes(key));
       if (!recipients.length) throw new Error("Tag an agent to send.");
+      // Names typed with `@.` are references too, unless also tagged.
+      references = [
+        ...new Set([
+          ...references,
+          ...(draft.quiet ?? [])
+            .map((person) => person.pubkey)
+            .filter((key) => !recipients.includes(key)),
+        ]),
+      ];
       // The workspace's agents join in the create with the tagged ones.
       const members = [...new Set([...recipients, ...(setup?.agents ?? [])])];
       // The agents already listed decide at once; only an unknown one waits

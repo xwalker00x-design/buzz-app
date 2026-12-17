@@ -635,7 +635,15 @@ function ForwardMessageDialog({
             : [session.viewer, ...people.map((person) => person.pubkey)],
         );
         const mentions = tagged.filter((key) => members.has(key));
-        const references = tagged.filter((key) => !members.has(key));
+        // Names typed with `@.` are references too, unless also tagged.
+        const references = [
+          ...new Set([
+            ...tagged.filter((key) => !members.has(key)),
+            ...(current.quiet ?? [])
+              .map((person) => person.pubkey)
+              .filter((key) => !mentions.includes(key)),
+          ]),
+        ];
         sent = saved ?? {
           id: session.messages.forward(
             channelId,
@@ -661,7 +669,9 @@ function ForwardMessageDialog({
                 note,
               }),
             },
-            tagged.length ? { mentions, references } : undefined,
+            tagged.length || references.length
+              ? { mentions, references }
+              : undefined,
           ),
           channelId,
           people,

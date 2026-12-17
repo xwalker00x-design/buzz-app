@@ -9,19 +9,19 @@ it.each([
     "a one-to-one DM's other member",
     [ada],
     { partner: ada.pubkey },
-    "Quiet mention: “Ada” gets every message in this DM anyway.",
+    "Ada already gets every message in this DM, so you can't name them without notifying them.",
   ],
   [
     "an agent the Solo toolbar sends to",
     [ada],
     { toolbar: [ada.pubkey] },
-    "Quiet mention: “Ada” is selected for this message in the agent picker, so they'd be notified anyway. Deselect them to name them quietly.",
+    "Ada is selected in the agent picker, so they'd be notified. Deselect them to name them without notifying them.",
   ],
   [
     "two toolbar agents",
     [ada, bea],
     { toolbar: [ada.pubkey, bea.pubkey] },
-    "Quiet mention: “Ada”, “Bea” are selected for this message in the agent picker, so they'd be notified anyway. Deselect them to name them quietly.",
+    "Ada and Bea are selected in the agent picker, so they'd be notified. Deselect them to name them without notifying them.",
   ],
   [
     "more than 32 people",
@@ -30,7 +30,7 @@ it.each([
       name: `P${i}`,
     })),
     {},
-    "Quiet mention: at most 32 people per message.",
+    "You can name up to 32 people without notifying them.",
   ],
   [
     "someone no one notifies anyway",

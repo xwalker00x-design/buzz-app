@@ -185,7 +185,9 @@ export function mentionDraft(value: unknown): MentionDraft {
       })),
     ...(named.length
       ? {
-          quiet: named.slice(0, 32).map(({ pubkey, name, start, end }) => ({
+          // Not trimmed: a paste over the limit is refused whole, never cut
+          // short into plain text.
+          quiet: named.map(({ pubkey, name, start, end }) => ({
             pubkey,
             name,
             start,

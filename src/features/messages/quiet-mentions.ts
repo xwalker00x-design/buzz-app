@@ -1,10 +1,21 @@
 import type { MentionRecipient } from "./mention-draft";
 
-/** The most people one message can name as references. */
-const MAX_QUIET = 32;
+/** The most people one message can name without notifying them. */
+export const MAX_QUIET = 32;
 
-const quoted = (people: readonly MentionRecipient[]) =>
-  [...new Set(people.map((person) => `“${person.name}”`))].join(", ");
+/** Why a draft can't name another person without notifying them. */
+export const QUIET_LIMIT = `You can name up to ${MAX_QUIET} people without notifying them.`;
+
+/** How many people a draft names without notifying them. */
+export const quietPeople = (quiet: readonly MentionRecipient[] = []) =>
+  new Set(quiet.map((person) => person.pubkey)).size;
+
+const names = (people: readonly MentionRecipient[]) => {
+  const unique = [...new Set(people.map((person) => person.name))];
+  return unique.length > 1
+    ? `${unique.slice(0, -1).join(", ")} and ${unique.at(-1)}`
+    : (unique[0] ?? "");
+};
 
 /**
  * Why a send can't name `quiet` people without notifying them, or undefined.
@@ -22,13 +33,12 @@ export function quietRefusal(
   if (!quiet.length) return undefined;
   const addressed = quiet.filter((person) => person.pubkey === partner);
   if (addressed.length)
-    return `Quiet mention: ${quoted(addressed)} gets every message in this DM anyway.`;
+    return `${names(addressed)} already gets every message in this DM, so you can't name them without notifying them.`;
   const picked = quiet.filter((person) => toolbar.includes(person.pubkey));
   if (picked.length)
-    return `Quiet mention: ${quoted(picked)} ${
+    return `${names(picked)} ${
       new Set(picked.map((person) => person.pubkey)).size > 1 ? "are" : "is"
-    } selected for this message in the agent picker, so they'd be notified anyway. Deselect them to name them quietly.`;
-  if (new Set(quiet.map((person) => person.pubkey)).size > MAX_QUIET)
-    return `Quiet mention: at most ${MAX_QUIET} people per message.`;
+    } selected in the agent picker, so they'd be notified. Deselect them to name them without notifying them.`;
+  if (quietPeople(quiet) > MAX_QUIET) return QUIET_LIMIT;
   return undefined;
 }

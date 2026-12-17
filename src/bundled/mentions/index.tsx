@@ -20,7 +20,7 @@ export const apply: PluginModule["apply"] = (ctx) => {
   });
   ctx.conversation.registerCompletion({
     id: "quiet",
-    title: "Quiet mention",
+    title: "Name without notifying",
     order: -10,
     endKeys: MENTION_END_KEYS,
     style: "mention",

@@ -160,6 +160,7 @@ import { entityHref } from "../repos/routes";
 import type { Entity, RepositoryHome } from "../repos/destinations";
 import { HELPFUL_HINT_REST_MS } from "../../shared/design-system/ui/hoverIntent";
 import { MENTION_END_KEYS } from "./mention-draft";
+import { QUIET_LIMIT } from "./quiet-mentions";
 
 // Pass-through spies: the real renderers run; tests count chip redraws.
 vi.mock("./MessageMarkdown", async (importOriginal) => {
@@ -12207,6 +12208,13 @@ it("sends a name picked after @. as a mention tag without a p tag, beside a noti
       name: "Person Bea, won't be notified",
     }),
   ).toBeVisible();
+  // The caret back at the end of her chip opens no picker over it.
+  act(() => h.input().setSelectionRange(8, 8));
+  await act(async () => {});
+  expect(screen.queryByRole("option", { name: /Bea/ })).toBeNull();
+  act(() =>
+    h.input().setSelectionRange(h.input().value.length, h.input().value.length),
+  );
   // The saved draft keeps her out of `recipient`, which older builds read.
   await waitFor(() =>
     expect(readView(h.scope, "draft:channel", null)).toMatchObject({
@@ -12241,33 +12249,25 @@ it("sends a name picked after @. as a mention tag without a p tag, beside a noti
   await user.click(
     await screen.findByRole("option", { name: /Honey.*won't be notified/ }),
   );
-  // Her chips in order: the notified one, then the quiet one.
+  // Her chips in order: the notified one, then the quiet one. The message
+  // notifies her, so both read as it will: notified.
+  const honeys = () =>
+    within(h.input()).queryAllByRole("img", { name: /^Person Honey/ });
+  expect(honeys().map((chip) => chip.getAttribute("aria-label"))).toEqual([
+    "Person Honey",
+    "Person Honey",
+  ]);
   const removes = within(h.input()).getAllByRole("button", {
     name: "Remove mention Honey",
   });
   expect(removes).toHaveLength(2);
   await user.click(removes[1] as HTMLElement);
-  expect(
-    within(h.input()).getByRole("img", { name: "Person Honey" }),
-  ).toBeVisible();
-  expect(
-    within(h.input()).queryByRole("img", {
-      name: "Person Honey, won't be notified",
-    }),
-  ).toBeNull();
-  // Undo brings the quiet chip back as it was; redo removes it again.
+  expect(honeys()).toHaveLength(1);
+  // Undo brings the quiet chip back; redo removes it again.
   act(() => h.input().undo(false));
-  expect(
-    within(h.input()).getByRole("img", {
-      name: "Person Honey, won't be notified",
-    }),
-  ).toBeVisible();
+  expect(honeys()).toHaveLength(2);
   act(() => h.input().undo(true));
-  expect(
-    within(h.input()).queryByRole("img", {
-      name: "Person Honey, won't be notified",
-    }),
-  ).toBeNull();
+  expect(honeys()).toHaveLength(1);
   await user.keyboard("today");
   fireEvent.click(h.send());
   await waitFor(() => expect(h.publish).toHaveBeenCalledOnce());
@@ -12279,6 +12279,33 @@ it("sends a name picked after @. as a mention tag without a p tag, beside a noti
   expect(event.tags.filter(([name]) => name === "mention")).toEqual([
     ["mention", bea.pubkey],
   ]);
+});
+
+it("refuses a paste that would name more than 32 people without notifying them, and keeps the draft", async () => {
+  const h = await mountQuietMentions({});
+  const people = Array.from({ length: 33 }, (_, index) => ({
+    key: keypair().pubkey,
+    name: `@Person${index}`,
+  }));
+  const paste = (some: typeof people) =>
+    pasteText(
+      h.input(),
+      some.map(({ name }) => name).join(" "),
+      // The composer's own copy, as it puts quiet names on the clipboard.
+      `<div data-buzz-copy><p>${some
+        .map(
+          ({ key, name }) =>
+            `<a data-buzz-quiet href="${profileTarget(key)}">${name}</a>`,
+        )
+        .join(" ")}</p></div>`,
+    );
+  paste(people);
+  expect(await screen.findByText(QUIET_LIMIT)).toBeVisible();
+  expect(h.input()).toHaveValue("");
+  paste(people.slice(0, 32));
+  expect(
+    within(h.input()).getAllByRole("img", { name: /won't be notified/ }),
+  ).toHaveLength(32);
 });
 
 it("doesn't offer a one-to-one DM's other member after @., since every message there notifies them", async () => {

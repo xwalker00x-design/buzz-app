@@ -3,6 +3,7 @@ import {
   isPlainCommandArrow,
   keyboardKey,
 } from "../../shared/keyboard-key";
+import { MAX_QUIET, quietPeople } from "./quiet-mentions";
 import {
   memo,
   useLayoutEffect,
@@ -423,6 +424,9 @@ export type EditableInputProps = Omit<
   onEditLink?(edit: ComposerLinkEdit): void;
   /** A paste would exceed the serialized message budget; nothing was inserted. */
   onPasteTooLong?(): void;
+  /** A paste or quote would name more people without notifying them than a
+   * message can; nothing was inserted. */
+  onQuietLimit?(): void;
   /** Handle semantic clipboard content only when prose paste permits it. */
   onSemanticPaste?(data: DataTransfer): boolean;
   /** Vet a pasted identity link as a notification recipient: the recipient under
@@ -500,6 +504,7 @@ export function EditableInput({
   isEmptyForShortcuts,
   onEditLink,
   onPasteTooLong,
+  onQuietLimit,
   onSemanticPaste,
   acceptRecipient,
   onPastedMentions,
@@ -531,6 +536,7 @@ export function EditableInput({
     isEmptyForShortcuts,
     onEditLink,
     onPasteTooLong,
+    onQuietLimit,
     onSemanticPaste,
     acceptRecipient,
     onAnnotationMenu,
@@ -555,6 +561,7 @@ export function EditableInput({
     isEmptyForShortcuts,
     onEditLink,
     onPasteTooLong,
+    onQuietLimit,
     onSemanticPaste,
     acceptRecipient,
     onAnnotationMenu,
@@ -1469,6 +1476,10 @@ export function EditableInput({
         }
       }
       const projected = projectComposerDocument(tr.doc);
+      if (quietPeople(projected.draft.quiet) > MAX_QUIET) {
+        current.current.onQuietLimit?.();
+        return null;
+      }
       const markdown = current.current.serializeDraft(projected.draft);
       if (markdown.length > current.current.maxLength) {
         onTooLong?.();
@@ -1521,10 +1532,12 @@ export function EditableInput({
         nodes.paragraph.create(),
       ]);
       tr.setSelection(Selection.atEnd(tr.doc));
-      if (
-        composerMarkdown(projectComposerDocument(tr.doc).draft).length >
-        current.current.maxLength
-      ) {
+      const quoted = projectComposerDocument(tr.doc).draft;
+      if (quietPeople(quoted.quiet) > MAX_QUIET) {
+        current.current.onQuietLimit?.();
+        return false;
+      }
+      if (composerMarkdown(quoted).length > current.current.maxLength) {
         current.current.onPasteTooLong?.();
         return false;
       }

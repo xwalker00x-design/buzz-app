@@ -48,6 +48,7 @@ import {
 } from "./selection-copy";
 import { profileKey, profileTarget } from "../profiles/target";
 import { scanMarkdown } from "../relay/message-content";
+import { ProfileMention } from "./ReferenceText";
 
 composerDOMFixture();
 afterEach(cleanup);
@@ -6270,9 +6271,22 @@ describe("pasting while this device opts out of conversion", () => {
       recipients: [],
       quiet: [{ pubkey: mic, start: 4, end: 16 }],
     });
-    // So does a name a sent message only referenced, copied from the timeline.
-    const sent = document.createElement("div");
-    sent.innerHTML = `<p>Ask <span data-mention-kind="person" data-mention-reference="" data-profile-target="${profileTarget(mic)}" data-mention-name="Mic Fixture">Mic Fixture</span></p>`;
+    // So does a name a sent message only referenced, copied from the
+    // timeline as it draws that name.
+    const sent = render(
+      <p>
+        Ask{" "}
+        <ProfileMention
+          text="@Mic Fixture"
+          target={`${profileTarget(mic)}`}
+          reference
+          profiles={new Map()}
+          agents={[]}
+          viewer={undefined}
+          resolveName={(_key, fallback) => fallback}
+        />
+      </p>,
+    ).container;
     const fromTimeline = mount("", {
       links: true,
       acceptRecipient: accept,

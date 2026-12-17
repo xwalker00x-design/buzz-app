@@ -1,5 +1,11 @@
 import { SEARCH_DEBOUNCE_MS } from "../../shared/search-debounce";
 import type { ConversationHostServices } from "../conversation/ConversationHost";
+import type {
+  ComposerCompletion,
+  ConversationExtensions,
+} from "../conversation/contracts";
+import type { Contribution } from "../../plugins/contributions";
+import { bundledContribution } from "../../plugins/provenance";
 // @vitest-environment jsdom
 import "@testing-library/jest-dom/vitest";
 import { composerDOMFixture } from "../messages/composer-testing";
@@ -107,7 +113,10 @@ afterEach(() => {
   vi.restoreAllMocks();
   vi.unstubAllGlobals();
 });
-function setup({ archived = [] as string[] } = {}) {
+function setup({
+  archived = [] as string[],
+  extensions = undefined as ConversationExtensions | undefined,
+} = {}) {
   const empty: never[] = [];
   const emoji = { status: "ready", entries: empty };
   const profiles = new Map();
@@ -264,6 +273,7 @@ function setup({ archived = [] as string[] } = {}) {
           : { to: typeof to === "string" ? [to] : to, at }
       }
       starred={starred}
+      extensions={extensions}
       channels={channels.channels}
       host={
         {
@@ -1219,12 +1229,13 @@ it("keeps each person's draft while another, or a new message, is shown", async 
   );
 });
 
-it("sends someone named outside the new DM as a reference", async () => {
-  const t = setup();
-  const [first, , third] = people;
-  if (!first || !third) throw new Error("No people");
+it("sends someone named outside the new DM, or after @., as a reference", async () => {
+  const t = setup({ extensions: await bundledMentionExtensions() });
+  const [first, , third, , fifth] = people;
+  if (!first || !third || !fifth) throw new Error("No people");
   t.profiles.set(first.pubkey, { name: first.name });
   t.profiles.set(third.pubkey, { name: third.name });
+  t.profiles.set(fifth.pubkey, { name: fifth.name });
   const text = "@Person 1 meet @Person 3";
   writeView(scope, `direct-message:draft:${first.pubkey}`, {
     text,
@@ -1245,12 +1256,45 @@ it("sends someone named outside the new DM as a reference", async () => {
     "Person 3 isn't in this DM and won't be notified.",
   );
   expect(notice).not.toHaveTextContent("Person 1");
+  // A name picked after @. is named, not notified: a reference too.
+  await t.user.type(screen.getByRole("textbox"), " and @.Person 5");
+  await t.user.click(
+    await screen.findByRole("option", { name: /Person 5.*won't be notified/ }),
+  );
   await t.user.click(send());
   await waitFor(() => expect(t.onStarted).toHaveBeenCalledOnce());
   const [, , mentions, , , references] = t.messages.send.mock.calls[0] ?? [];
   expect(mentions).toEqual([first.pubkey]);
-  expect(references).toEqual([third.pubkey]);
+  expect(references).toEqual([third.pubkey, fifth.pubkey]);
 });
+
+/** The bundled mentions plugin's own completions, `@name` and `@.name`. */
+async function bundledMentionExtensions() {
+  const { apply } = await import("../../bundled/mentions");
+  const completions: Contribution<ComposerCompletion>[] = [];
+  apply({
+    conversation: {
+      registerCompletion: (completion: ComposerCompletion & { id: string }) => {
+        const entry = {
+          ...completion,
+          key: `buzz.mentions/${completion.id}`,
+          pluginId: "buzz.mentions",
+          revision: "1",
+        };
+        bundledContribution(entry);
+        completions.push(entry);
+      },
+      registerTool: () => {},
+    },
+  } as never);
+  const empty: [] = [];
+  const none = { snapshot: () => empty, subscribe: () => () => {} };
+  return {
+    tools: none,
+    inline: none,
+    completions: { snapshot: () => completions, subscribe: () => () => {} },
+  } as unknown as ConversationExtensions;
+}
 
 it("keeps a draft for whom it was while its recipient is replaced", async () => {
   const t = setup();

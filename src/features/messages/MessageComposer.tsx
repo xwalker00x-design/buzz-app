@@ -49,6 +49,7 @@ import {
 import { writeClipboardText } from "../../shared/clipboard";
 import {
   AddressedAgentsContext,
+  ToolbarAgentsContext,
   SelectedMentionContext,
 } from "./selected-mention-context";
 import { DraftMentionRoster } from "./draft-mention-roster";
@@ -63,7 +64,12 @@ import {
   pastedMentionRecipient,
 } from "./mention-admission";
 import { rememberMention } from "./mention-history";
-import { quietRefusal } from "./quiet-mentions";
+import {
+  MAX_QUIET,
+  QUIET_LIMIT,
+  quietPeople,
+  quietRefusal,
+} from "./quiet-mentions";
 import {
   composerChips,
   readComposerSnapshot,
@@ -2814,8 +2820,11 @@ function Composer({
       terminator = undefined;
     }
     // A quiet name is a reference: anyone may be named, no one is notified.
-    if (recipient?.quiet && (valueRef.current.quiet?.length ?? 0) >= 32) {
-      setError("Quiet mention: at most 32 people per message.");
+    if (
+      recipient?.quiet &&
+      quietPeople([...(valueRef.current.quiet ?? []), recipient]) > MAX_QUIET
+    ) {
+      setError(QUIET_LIMIT);
       return false;
     }
     if (recipient && !recipient.quiet && !admits()(recipient.pubkey)) {
@@ -4161,12 +4170,6 @@ function Composer({
           : {}),
       });
       if (quietRefused) throw new Error(quietRefused);
-      // A new conversation's first message is sent by its creator, which
-      // tags only the people it starts the conversation with.
-      if (submission && quietNamed.length)
-        throw new Error(
-          "Quiet mention: not available in a new conversation's first message.",
-        );
       if (submission) {
         // SoloDraft filters the captured choices against its final recipient set.
         submission.submit(
@@ -4282,8 +4285,7 @@ function Composer({
             .filter((key) => !recipients.includes(key)),
         ]),
       ];
-      if (references.length > 32)
-        throw new Error("Quiet mention: at most 32 people per message.");
+      if (references.length > MAX_QUIET) throw new Error(QUIET_LIMIT);
       attempt.signal.throwIfAborted();
       if (sendingFiles().some((item) => item.status === "error")) return;
       if (
@@ -4984,6 +4986,17 @@ function Composer({
     (a, b) => a.pubkey === b.pubkey && a.name === b.name,
   );
   const addressedAgents = useEqualList(addressedKeys, Object.is);
+  // The same agents a send refuses to name without notifying.
+  const toolbarAgents = useEqualList(
+    routedAudience && !routedAudience.opensWithTag
+      ? routed
+          .map((person) => person.pubkey)
+          .filter(
+            (key) => !value.recipients.some((person) => person.pubkey === key),
+          )
+      : [],
+    Object.is,
+  );
   // Availability is read during render, so it stays a prop that changes with
   // the host's panels; dispatch goes through the latest handler.
   const accessoryCommands = useLatestCallbacks({
@@ -5267,19 +5280,23 @@ function Composer({
               <AddressedAgentsContext.Provider
                 value={editing.target ? noAgents : addressedAgents}
               >
-                <ComposerCompletions
-                  registry={extensions.completions}
-                  identityMarks={extensions.identityMarks}
-                  editor={completion}
-                  input={input}
-                  session={session}
-                  scope={scope}
-                  channelId={channelId}
-                  threadRootId={threadRootId}
-                  inviteAgents={agentChoices && !editing.target}
-                  replace={replaceCompletion}
-                  resolved={chips.length ? { ...value, tokens: chips } : value}
-                />
+                <ToolbarAgentsContext.Provider value={toolbarAgents}>
+                  <ComposerCompletions
+                    registry={extensions.completions}
+                    identityMarks={extensions.identityMarks}
+                    editor={completion}
+                    input={input}
+                    session={session}
+                    scope={scope}
+                    channelId={channelId}
+                    threadRootId={threadRootId}
+                    inviteAgents={agentChoices && !editing.target}
+                    replace={replaceCompletion}
+                    resolved={
+                      chips.length ? { ...value, tokens: chips } : value
+                    }
+                  />
+                </ToolbarAgentsContext.Provider>
               </AddressedAgentsContext.Provider>
             </WorkspaceCompletion.Provider>
           )}
@@ -5547,6 +5564,7 @@ function Composer({
                 notified={notified}
                 onRemoveMention={leadingCommands.removeMention}
                 onRemoveQuiet={leadingCommands.removeQuiet}
+                onQuietLimit={() => setError(QUIET_LIMIT)}
                 onSemanticPaste={(data) => {
                   const reference = pastedForward(data);
                   if (reference) {

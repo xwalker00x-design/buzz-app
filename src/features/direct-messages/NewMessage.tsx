@@ -608,6 +608,15 @@ export function NewMessage({
         ]);
         const tagged = draft.recipients.map((person) => person.pubkey);
         const mentions = tagged.filter((key) => members.has(key));
+        // Names typed with `@.` are references too, unless also tagged.
+        const references = [
+          ...new Set([
+            ...tagged.filter((key) => !members.has(key)),
+            ...(draft.quiet ?? [])
+              .map((person) => person.pubkey)
+              .filter((key) => !mentions.includes(key)),
+          ]),
+        ];
         const messageId = sendWithOwnerMentions(
           session,
           explicitRecipientIds?.filter((key) => members.has(key)),
@@ -626,7 +635,7 @@ export function NewMessage({
                   ...(starred ? { starred } : {}),
                 }),
               },
-              tagged.filter((key) => !members.has(key)),
+              references,
             ),
         );
         current = {

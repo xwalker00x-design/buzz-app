@@ -198,8 +198,10 @@ function serialize(
           target,
           `@${node.getAttribute("data-mention-name") ?? node.textContent}`,
           undefined,
-          // A name the message didn't notify pastes back as a quiet name.
-          node.hasAttribute("data-mention-reference"),
+          // A name the message didn't notify pastes back as a quiet name,
+          // whether it draws as a reference or as a muted chip.
+          node.hasAttribute("data-mention-reference") ||
+            node.hasAttribute("data-muted"),
         )
       : inner;
   if (tag === "A")

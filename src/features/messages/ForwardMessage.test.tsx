@@ -30,6 +30,12 @@ import type { OutboxRecovery, OutgoingEvent } from "../relay/outbox";
 import type { RelaySession } from "../relay/session";
 import { ForwardMessageProvider, useForwardMessage } from "./ForwardMessage";
 import { MessageActionBar } from "./MessageActionBar";
+import type {
+  ComposerCompletion,
+  ConversationExtensions,
+} from "../conversation/contracts";
+import type { Contribution } from "../../plugins/contributions";
+import { bundledContribution } from "../../plugins/provenance";
 import { MessageMarkdown } from "./MessageMarkdown";
 
 const viewer = "a".repeat(64),
@@ -153,6 +159,7 @@ function setup({
   nested = false,
   content = <Trigger />,
   unavailable = false,
+  extensions,
   initialTarget = {
     version: 1,
     kind: "conversation",
@@ -166,6 +173,7 @@ function setup({
   /** The source message can't be read: deleted, or no longer the viewer's. */
   unavailable?: boolean;
   initialTarget?: OpenTarget;
+  extensions?: ConversationExtensions;
 } = {}) {
   const history = createMemoryHistory();
   const controller = createNavigationController(history);
@@ -316,6 +324,7 @@ function setup({
         session={session}
         scope={scope}
         navigation={navigation}
+        extensions={extensions}
         renderDialog
       >
         {nested ? (
@@ -343,6 +352,33 @@ function setup({
     profiles,
     channels,
   };
+}
+/** The bundled mentions plugin's own completions, `@name` and `@.name`. */
+async function bundledMentionExtensions() {
+  const { apply } = await import("../../bundled/mentions");
+  const completions: Contribution<ComposerCompletion>[] = [];
+  apply({
+    conversation: {
+      registerCompletion: (completion: ComposerCompletion & { id: string }) => {
+        const entry = {
+          ...completion,
+          key: `buzz.mentions/${completion.id}`,
+          pluginId: "buzz.mentions",
+          revision: "1",
+        };
+        bundledContribution(entry);
+        completions.push(entry);
+      },
+      registerTool: () => {},
+    },
+  } as never);
+  const empty: [] = [];
+  const none = { snapshot: () => empty, subscribe: () => () => {} };
+  return {
+    tools: none,
+    inline: none,
+    completions: { snapshot: () => completions, subscribe: () => () => {} },
+  } as unknown as ConversationExtensions;
 }
 async function choose(user: ReturnType<typeof userEvent.setup>) {
   await user.click(screen.getByRole("button", { name: "Forward source" }));
@@ -790,10 +826,21 @@ it("keeps pending work through passive Back and completes without replay on Forw
   expect(messages.send).toHaveBeenCalledTimes(1);
 });
 
-it("tags the note's mentions on the forward, naming outsiders as references", async () => {
+it("tags the note's mentions on the forward, naming outsiders and names picked after @. as references", async () => {
   const user = userEvent.setup();
-  const { messages } = setup();
+  const { messages, directMessages } = setup({
+    extensions: await bundledMentionExtensions(),
+  });
   const morgan = "d".repeat(64);
+  const riley = "9".repeat(64);
+  directMessages.people.mockImplementation(async () => ({
+    people: [
+      { pubkey: recipient, name: "Avery Chen" },
+      { pubkey: morgan, name: "Morgan Lee" },
+      { pubkey: riley, name: "Riley Park" },
+    ],
+    hasMore: false,
+  }));
   // The note keeps its draft under the dialog's own key.
   const id = "00000000-0000-4000-8000-000000000000";
   vi.spyOn(crypto, "randomUUID").mockReturnValue(id);
@@ -810,13 +857,52 @@ it("tags the note's mentions on the forward, naming outsiders as references", as
       screen.getByRole("textbox", { name: "Note (optional)" }),
     ).toHaveTextContent("@Avery Chen and @Morgan Lee"),
   );
+  // A name picked after @. is named, not notified: a reference too.
+  await user.type(
+    screen.getByRole("textbox", { name: "Note (optional)" }),
+    " and @.Ril",
+  );
+  await user.click(
+    await screen.findByRole("option", { name: /Riley.*won't be notified/ }),
+  );
   await user.click(
     screen.getByRole("button", { name: "Forward to Avery Chen" }),
   );
   await waitFor(() => expect(messages.forward).toHaveBeenCalledOnce());
   expect(messages.forward.mock.calls[0]?.[5]).toEqual({
     mentions: [recipient],
-    references: [morgan],
+    references: [morgan, riley],
+  });
+});
+it("sends a note that only names someone after @. with that name as a reference", async () => {
+  const user = userEvent.setup();
+  const { messages, directMessages } = setup({
+    extensions: await bundledMentionExtensions(),
+  });
+  const riley = "9".repeat(64);
+  directMessages.people.mockImplementation(async () => ({
+    people: [
+      { pubkey: recipient, name: "Avery Chen" },
+      { pubkey: riley, name: "Riley Park" },
+    ],
+    hasMore: false,
+  }));
+  await choose(user);
+  await user.type(
+    screen.getByRole("textbox", { name: "Note (optional)" }),
+    "fyi @.Ril",
+  );
+  await user.click(
+    await screen.findByRole("option", { name: /Riley.*won't be notified/ }),
+  );
+  await user.click(
+    screen.getByRole("button", { name: "Forward to Avery Chen" }),
+  );
+  await waitFor(() => expect(messages.forward).toHaveBeenCalledOnce());
+  // Nobody is notified, but the send isn't dropped: she is named.
+  expect(messages.forward.mock.calls[0]?.[5]).toEqual({
+    mentions: [],
+    references: [riley],
   });
 });
 it("tags a channel's members from the note, naming outsiders as references", async () => {
