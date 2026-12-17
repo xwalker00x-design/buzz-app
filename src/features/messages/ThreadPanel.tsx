@@ -968,8 +968,6 @@ function ThreadMessages({
     unreadSnapshot,
     unreadSnapshot,
   );
-  // Pre-index descendant unread counts once per unread/reply update so rendering
-  // each branch reads O(1) instead of scanning session.unread.attention per row.
   // biome-ignore lint/correctness/useExhaustiveDependencies: threadUnread invalidates this memo whenever thread unread attention updates.
   const branchUnreadCounts = useMemo(
     () =>
@@ -2817,8 +2815,6 @@ function ThreadMessages({
       const currentDay = new Date(row.createdAt * 1000).toDateString();
       const day = depth === 0 && previousDay !== currentDay;
       if (depth === 0) previousDay = currentDay;
-      // A row with replies breaks continuation for the next sibling whether
-      // its branch is collapsed or expanded.
       previousReply = children?.length ? undefined : row;
       previousParent = parent;
       items.push({
