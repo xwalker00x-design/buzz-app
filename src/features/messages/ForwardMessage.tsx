@@ -1,3 +1,4 @@
+import { quietRefusal } from "./quiet-mentions";
 import { isPrivateForwardSource } from "./is-private-forward-source";
 import { snapshotAttachments } from "../relay/forwarded-message";
 import { copyAsForward } from "./forward-clipboard";
@@ -420,9 +421,15 @@ function ForwardMessageDialog({
     };
   }, [scope, noteChannel, noteKey]);
   // A channel destination completes from its members; people from the picks.
+  // Forwarding to one person opens a one-to-one DM with them.
+  const partner =
+    !channel && people.length === 1 ? people[0]?.pubkey : undefined;
   const roster = useMemo(
-    () => (channel ? undefined : { recipients: people }),
-    [channel, people],
+    () =>
+      channel
+        ? undefined
+        : { recipients: people, ...(partner ? { partner } : {}) },
+    [channel, people, partner],
   );
   // Completions and their chips only: the forward carries no note attachments.
   const noteExtensions = useMemo(
@@ -579,6 +586,22 @@ function ForwardMessageDialog({
         | Pick<PendingForward, "id" | "channelId" | "people" | "channel">
         | undefined = recovered;
       if (!sent) {
+        // Whoever gets every message in the DM it goes to can't be named
+        // without notifying them, as in the composer.
+        const dmMembers = channel
+          ? session.channels
+              .list()
+              .channels.find(
+                (item) => item.id === channel.id && item.channelType === "dm",
+              )?.members
+          : undefined;
+        const refused = quietRefusal(current.quiet ?? [], {
+          partner:
+            dmMembers?.length === 2
+              ? dmMembers.find((key) => key !== session.viewer)
+              : partner,
+        });
+        if (refused) throw new Error(refused);
         const validateRecipient = () => {
           if (
             channel &&

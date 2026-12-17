@@ -888,10 +888,15 @@ it("sends a note that only names someone after @. with that name as a reference"
     hasMore: false,
   }));
   await choose(user);
-  await user.type(
-    screen.getByRole("textbox", { name: "Note (optional)" }),
-    "fyi @.Ril",
-  );
+  const note = screen.getByRole("textbox", { name: "Note (optional)" });
+  await user.type(note, "fyi @.");
+  expect(
+    await screen.findByRole("option", { name: /Riley.*won't be notified/ }),
+  ).toBeVisible();
+  // The one person it goes to gets every message in the DM it opens, so
+  // they aren't offered.
+  expect(screen.queryByRole("option", { name: /Avery/ })).toBeNull();
+  await user.type(note, "Ril", { skipClick: true });
   await user.click(
     await screen.findByRole("option", { name: /Riley.*won't be notified/ }),
   );
@@ -904,6 +909,37 @@ it("sends a note that only names someone after @. with that name as a reference"
     mentions: [],
     references: [riley],
   });
+});
+it("refuses a note that names the one person it goes to without notifying them", async () => {
+  const user = userEvent.setup();
+  const { messages } = setup();
+  const id = "00000000-0000-4000-8000-000000000001";
+  vi.spyOn(crypto, "randomUUID").mockReturnValue(id);
+  // A note that named her quietly before she was the only recipient.
+  writeView(scope, `message:forward-note:${id}`, {
+    text: "fyi @Avery Chen",
+    recipients: [],
+    quiet: [
+      { pubkey: recipient, name: "Avery Chen", start: 4, end: 15, quiet: true },
+    ],
+  });
+  await choose(user);
+  await waitFor(() =>
+    expect(
+      screen.getByRole("textbox", { name: "Note (optional)" }),
+    ).toHaveTextContent("fyi @Avery Chen"),
+  );
+  await user.click(
+    screen.getByRole("button", { name: "Forward to Avery Chen" }),
+  );
+  expect(
+    (
+      await screen.findAllByText(
+        "Avery Chen already gets every message in this DM, so you can't name them without notifying them.",
+      )
+    )[0],
+  ).toBeVisible();
+  expect(messages.forward).not.toHaveBeenCalled();
 });
 it("tags a channel's members from the note, naming outsiders as references", async () => {
   const user = userEvent.setup();

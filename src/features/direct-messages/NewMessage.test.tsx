@@ -1256,8 +1256,14 @@ it("sends someone named outside the new DM, or after @., as a reference", async 
     "Person 3 isn't in this DM and won't be notified.",
   );
   expect(notice).not.toHaveTextContent("Person 1");
-  // A name picked after @. is named, not notified: a reference too.
-  await t.user.type(screen.getByRole("textbox"), " and @.Person 5");
+  // A name picked after @. is named, not notified: a reference too. The one
+  // person in To isn't offered, since the DM it starts notifies them.
+  await t.user.type(screen.getByRole("textbox"), " and @.Person ");
+  expect(
+    await screen.findByRole("option", { name: /Person 5.*won't be notified/ }),
+  ).toBeVisible();
+  expect(screen.queryByRole("option", { name: /Person 1(?!\d)/ })).toBeNull();
+  await t.user.type(screen.getByRole("textbox"), "5", { skipClick: true });
   await t.user.click(
     await screen.findByRole("option", { name: /Person 5.*won't be notified/ }),
   );
@@ -1266,6 +1272,38 @@ it("sends someone named outside the new DM, or after @., as a reference", async 
   const [, , mentions, , , references] = t.messages.send.mock.calls[0] ?? [];
   expect(mentions).toEqual([first.pubkey]);
   expect(references).toEqual([third.pubkey, fifth.pubkey]);
+});
+
+it("refuses to name the one person in To without notifying them, since the DM it starts notifies them", async () => {
+  const t = setup();
+  const [first] = people;
+  if (!first) throw new Error("No people");
+  t.profiles.set(first.pubkey, { name: first.name });
+  // A draft that named them quietly before they were the only recipient.
+  writeView(scope, `direct-message:draft:${first.pubkey}`, {
+    text: "ask @Person 1",
+    recipients: [],
+    quiet: [
+      {
+        pubkey: first.pubkey,
+        name: first.name,
+        start: 4,
+        end: 13,
+        quiet: true,
+      },
+    ],
+  });
+  t.mount(undefined, first.pubkey);
+  await waitFor(() =>
+    expect(screen.getByRole("textbox")).toHaveTextContent("ask @Person 1"),
+  );
+  await t.user.click(send());
+  expect(
+    await screen.findByText(
+      "Person 1 already gets every message in this DM, so you can't name them without notifying them.",
+    ),
+  ).toBeVisible();
+  expect(t.messages.send).not.toHaveBeenCalled();
 });
 
 /** The bundled mentions plugin's own completions, `@name` and `@.name`. */

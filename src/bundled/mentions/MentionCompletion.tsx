@@ -236,7 +236,7 @@ export function MentionCompletion({
     const partner =
       channel?.channelType === "dm" && channel.members?.length === 2
         ? channel.members.find((key) => key !== session.viewer)
-        : undefined;
+        : roster?.partner;
     const matching = !admitted
       ? []
       : quiet

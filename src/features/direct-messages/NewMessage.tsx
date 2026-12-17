@@ -275,7 +275,12 @@ export function NewMessage({
     [recipients, verified, profiles, session.profiles],
   );
   const recipientNames = named.map((person) => person.name).join(", ");
-  const roster = useMemo(() => ({ recipients }), [recipients]);
+  // One person in To starts a one-to-one DM with them.
+  const partner = recipients.length === 1 ? recipients[0]?.pubkey : undefined;
+  const roster = useMemo(
+    () => ({ recipients, ...(partner ? { partner } : {}) }),
+    [recipients, partner],
+  );
   // Text still in the To field may be a recipient not chosen yet, so Send
   // waits for it to become one or be cleared.
   const [typed, setTyped] = useState(false);
